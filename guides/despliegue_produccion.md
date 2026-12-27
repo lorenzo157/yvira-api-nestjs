@@ -64,6 +64,8 @@ Abrir la web en el navegador, iniciar sesión y recargar la página en una panta
    ```
    Después de entrar, cambiarla desde la lista de usuarios. El archivo no se actualiza: queda con la clave inicial, que ya no sirve.
 
+   > La contraseña `contra` que figura en `seed.sql` sirve solo en desarrollo: en la VM, el script la reemplaza en el primer deploy. Los deploys siguientes no la modifican.
+
 ## Qué hace el script
 
 `app_actualiza` baja el tag en `/srv/app` y llama a `deploy/instalar.sh`:
