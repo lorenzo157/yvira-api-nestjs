@@ -17,7 +17,6 @@ import { Diseases } from './entities/Diseases';
 import { DiseaseTree } from './entities/DiseaseTree';
 import { SimplyReadTreeDto } from './dto/simply-read-tree.dto';
 import { ReadTreeDto } from './dto/read-tree.dto';
-import { S3Service } from '../utils/s3.service';
 import { FileStorageFactory } from '../utils/file-storage.factory';
 import { PATH_TREES_PHOTOS } from '../utils/constants';
 @Injectable()
@@ -35,7 +34,6 @@ export class TreeService {
     @InjectRepository(Pests) private readonly pestRepository: Repository<Pests>,
     @InjectRepository(PestTree) private readonly pestTreeRepository: Repository<PestTree>,
     private readonly projectService: ProjectService,
-    private readonly s3Service: S3Service,
     private readonly fileStorageFactory: FileStorageFactory,
     private readonly dataSource: DataSource,
   ) {}
@@ -407,7 +405,8 @@ export class TreeService {
       }
       await queryRunner.manager.delete(Trees, { idTree });
 
-      await this.s3Service.deleteFile(`${PATH_TREES_PHOTOS}tree_${idTree}.jpg`);
+      const fileStorageService = this.fileStorageFactory.getFileStorageService();
+      await fileStorageService.deleteFile(`${PATH_TREES_PHOTOS}tree_${idTree}.jpg`);
 
       await queryRunner.commitTransaction();
     } catch (error) {
