@@ -20,7 +20,13 @@ export class FileController {
   async serveFile(@Param('path') filePath: string[], @Res() res: Response) {
     try {
       const relativePath = Array.isArray(filePath) ? filePath.join('/') : filePath;
-      const fullPath = path.resolve(process.cwd(), this.storagePath, relativePath);
+      const storageRoot = path.resolve(process.cwd(), this.storagePath);
+      const fullPath = path.resolve(storageRoot, relativePath);
+
+      // Never serve anything outside the storage folder (e.g. ../../etc/passwd)
+      if (!fullPath.startsWith(storageRoot + path.sep)) {
+        throw new NotFoundException('File not found');
+      }
 
       // Check if file exists
       if (!fs.existsSync(fullPath)) {
