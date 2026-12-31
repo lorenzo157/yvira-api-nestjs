@@ -44,7 +44,7 @@ The API now returns different URL formats based on storage type:
 **S3 Storage:**
 ```json
 {
-  "pathPhoto": "https://your-bucket.s3.amazonaws.com/trees/tree_123.jpg",
+  "pathPhoto": "https://your-bucket.s3.amazonaws.com/trees_photos/tree_123_<uuid>.jpg",
   "photoStorageType": "s3"
 }
 ```
@@ -52,17 +52,16 @@ The API now returns different URL formats based on storage type:
 **Local Storage:**
 ```json
 {
-  "pathPhoto": "http://localhost:3000/api/files/trees/tree_123.jpg",
+  "pathPhoto": "http://localhost:3000/api/files/trees_photos/tree_123_<uuid>.jpg",
   "photoStorageType": "local"
 }
 ```
 
 ### Frontend Considerations
 
-The frontend doesn't need to change! The API always returns a complete URL that can be used directly in:
-- `<img src="{pathPhoto}" />` (HTML)
-- `Image` components (React, Vue, etc.)
-- Any HTTP client
+The API always returns a complete URL. With local storage the photo is only served to users with an open session:
+- **Web**: use the URL directly in `<img src="{pathPhoto}" />`; the browser sends the session cookie
+- **Mobile app**: `Image` needs the `Authorization: Bearer <token>` header (see `src/utils/photo-source.ts`)
 
 The `photoStorageType` field is provided for debugging or analytics purposes.
 
@@ -71,11 +70,14 @@ The `photoStorageType` field is provided for debugging or analytics purposes.
 **Local Storage:**
 ```
 ./uploads/photos/
-├── trees/
-│   ├── tree_1.jpg
-│   ├── tree_2.jpg
+├── trees_photos/
+│   ├── tree_1_<uuid>.jpg
+│   ├── tree_2_<uuid>.jpg
 │   └── ...
 ```
+
+Every upload gets a new name (the `uuid` part is random) and the replaced photo is deleted.
+Photos saved before this change keep their old name (`tree_1.jpg`) and still work.
 
 **S3 Storage:**
 Files are stored in your S3 bucket with the same path structure.
@@ -97,8 +99,8 @@ To switch from S3 to local storage (or vice versa):
 
 ### Security
 
-- **Local Storage**: Files are served through the application with proper security headers
-- **S3 Storage**: Uses public-read ACL for direct browser access
+- **Local Storage**: Files are served through the application, only to users with an open session
+- **S3 Storage**: Uses public-read ACL for direct browser access: whoever has the URL can see the photo without a session (the URL cannot be guessed)
 - All uploads still require proper authentication through your API
 
 ## Troubleshooting

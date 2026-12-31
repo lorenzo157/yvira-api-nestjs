@@ -1,6 +1,6 @@
-import { Injectable } from '@nestjs/common';
+import { BadRequestException, Injectable, Logger, NotFoundException } from '@nestjs/common';
 import { CreateTreeDto } from './dto/create-tree.dto';
-import { DataSource, Repository } from 'typeorm';
+import { DataSource, QueryRunner, Repository } from 'typeorm';
 import { Filter } from './dto/filter';
 import { Trees } from './entities/Trees';
 import { InjectRepository } from '@nestjs/typeorm';
@@ -19,13 +19,56 @@ import { SimplyReadTreeDto } from './dto/simply-read-tree.dto';
 import { ReadTreeDto } from './dto/read-tree.dto';
 import { FileStorageFactory } from '../utils/file-storage.factory';
 import { PATH_TREES_PHOTOS } from '../utils/constants';
+import { UnitWork } from '../unitwork/entities/UnitWork';
+import { Projects } from '../project/entities/Projects';
+import { randomUUID } from 'crypto';
+import { basename } from 'path';
+
+// How the filter options show an empty value
+const NOT_SPECIFIED = 'No especifica';
+
+const BOOLEAN_FILTERS = ['isDead', 'isMissing', 'isMovable', 'isRestrictable', 'exposedRoots'];
+// Filters by a column of the tree
+const TREE_FILTERS = [
+  ...BOOLEAN_FILTERS,
+  'dch',
+  'perimeter',
+  'height',
+  'incline',
+  'potentialDamage',
+  'frequencyUse',
+  'risk',
+  'species',
+  'gender',
+  'treeTypeName',
+  'windExposure',
+  'vigor',
+  'canopyDensity',
+  'growthSpace',
+  'streetMateriality',
+  'treeValue',
+  'useUnderTheTree',
+];
+
+// Filters by something a tree can have several of
+const RELATION_FILTERS = new Map([
+  ['diseases', { entity: DiseaseTree, field: 'disease' }],
+  ['pests', { entity: PestTree, field: 'pest' }],
+  ['conflicts', { entity: ConflictTree, field: 'conflict' }],
+  ['intervention', { entity: InterventionTree, field: 'intervention' }],
+]);
+
+// Diseases and pests are not here because an unknown one is added to its table
+const UNKNOWN_NAME = { conflict: 'Conflicto desconocido', intervention: 'Intervención desconocida' };
+
 @Injectable()
 export class TreeService {
+  private readonly logger = new Logger(TreeService.name);
+
   constructor(
     @InjectRepository(Trees) private readonly treeRepository: Repository<Trees>,
     @InjectRepository(Conflicts) private readonly conflictRepository: Repository<Conflicts>,
     @InjectRepository(ConflictTree) private readonly conflictTreeRepository: Repository<ConflictTree>,
-    @InjectRepository(Defects) private readonly defectRepository: Repository<Defects>,
     @InjectRepository(DefectTree) private readonly defectTreeRepository: Repository<DefectTree>,
     @InjectRepository(Diseases) private readonly diseaseRepository: Repository<Diseases>,
     @InjectRepository(DiseaseTree) private readonly diseaseTreeRepository: Repository<DiseaseTree>,
@@ -38,20 +81,43 @@ export class TreeService {
     private readonly dataSource: DataSource,
   ) {}
 
-  async createTree(createTreeDto: CreateTreeDto) {
+  async createTree(createTreeDto: CreateTreeDto): Promise<number> {
+    const { idTree, isNew } = await this.insertTree(createTreeDto);
+    // The first answer did not reach the app, and the inspector may have corrected something before trying again
+    return isNew ? idTree : this.updateTreeById(idTree, createTreeDto);
+  }
+
+  // Every survey has its own start time, so the same one in the same project is a repeated attempt and not another tree
+  private async findSameSurvey(projectId: number, startTime: Date, queryRunner: QueryRunner): Promise<Trees | null> {
+    if (!startTime) return null;
+    // Waits until the first attempt ends, in case it is still being saved
+    await queryRunner.query('SELECT pg_advisory_xact_lock(hashtext($1))', [`${projectId} ${startTime.toISOString()}`]);
+    return queryRunner.manager.findOne(Trees, { where: { project: { idProject: projectId }, treeInfoCollectionStartTime: startTime } });
+  }
+
+  // Inside a transaction every query has to go through its queryRunner. Asking the pool for another connection while holding one
+  // blocks the whole API when many trees are saved at once: each one waits for a connection that the others never release
+  private async insertTree(createTreeDto: CreateTreeDto): Promise<{ idTree: number; isNew: boolean }> {
+    const { conflictsNames, createDefectsDtos, diseasesNames, interventionsNames, pestsNames, projectId, photoFile, ...treeData } =
+      createTreeDto;
+
     const queryRunner = this.dataSource.createQueryRunner();
     await queryRunner.connect();
     await queryRunner.startTransaction();
 
-    const { conflictsNames, createDefectsDtos, diseasesNames, interventionsNames, pestsNames, projectId, photoFile, ...treeData } =
-      createTreeDto;
+    let newPhoto: string;
     try {
-      const project = await this.projectService.findProject(projectId);
+      const savedBefore = await this.findSameSurvey(projectId, treeData.treeInfoCollectionStartTime, queryRunner);
+      if (savedBefore) {
+        await queryRunner.commitTransaction();
+        return { idTree: savedBefore.idTree, isNew: false };
+      }
 
       let newTree = this.treeRepository.create({
         ...treeData,
-        neighborhood: null,
-        project,
+        // The neighborhood is not set here: a trigger of the database does it from the coordinates
+        datetime: new Date(),
+        project: { idProject: projectId },
       });
 
       newTree = await queryRunner.manager.save(Trees, newTree);
@@ -84,9 +150,12 @@ export class TreeService {
 
       if (createDefectsDtos?.length > 0) {
         for (const defectDto of createDefectsDtos) {
-          const entity = await this.defectRepository.findOne({
+          const entity = await queryRunner.manager.findOne(Defects, {
             where: { defectName: defectDto.defectName },
           });
+          if (!entity) {
+            throw new BadRequestException(`Defecto desconocido: ${defectDto.defectName}`);
+          }
 
           const defectTree = this.defectTreeRepository.create({
             tree: newTree,
@@ -99,17 +168,15 @@ export class TreeService {
         }
       }
       if (photoFile) {
-        const pathFile = `${PATH_TREES_PHOTOS}tree_${newTree.idTree}.jpg`;
-        const fileStorageService = this.fileStorageFactory.getFileStorageService();
-        const uploadResult = await fileStorageService.uploadFile(photoFile, pathFile);
-        // Save the returned URL to the tree object
-        newTree.pathPhoto = uploadResult.url;
-        await queryRunner.manager.save(Trees, newTree);
+        newPhoto = await this.uploadPhoto(newTree.idTree, photoFile);
+        // Update only this column: saving the whole tree would erase the neighborhood set by the trigger
+        await queryRunner.manager.update(Trees, { idTree: newTree.idTree }, { pathPhoto: newPhoto });
       }
       await queryRunner.commitTransaction();
-      return newTree.idTree;
+      return { idTree: newTree.idTree, isNew: true };
     } catch (error) {
       await queryRunner.rollbackTransaction();
+      await this.removePhotos([newPhoto]);
       throw error;
     } finally {
       await queryRunner.release();
@@ -122,11 +189,11 @@ export class TreeService {
     relationRepository: Repository<any>, // Repository for the relation (e.g., pestTreeRepository)
     tree: Trees, // The tree entity being associated
     entityField: string, // The field name in the relation entity (e.g., 'pest' or 'disease')
-    queryRunner: any,
+    queryRunner: QueryRunner,
   ) {
     if (names?.length > 0) {
-      for (const name of names) {
-        let entity = await entityRepository.findOne({
+      for (const name of new Set(names)) {
+        let entity = await queryRunner.manager.findOne(entityRepository.target, {
           where: { [entityField + 'Name']: name },
         });
 
@@ -136,13 +203,15 @@ export class TreeService {
           entity = await queryRunner.manager.save(entityRepository.target, entity);
         }
 
-        if (entity) {
-          const relation = relationRepository.create({
-            tree: tree,
-            [entityField]: entity, // Dynamically set the field (e.g., 'pest', 'disease')
-          });
-          await queryRunner.manager.save(relationRepository.target, relation);
+        if (!entity) {
+          throw new BadRequestException(`${UNKNOWN_NAME[entityField]}: ${name}`);
         }
+
+        const relation = relationRepository.create({
+          tree: tree,
+          [entityField]: entity, // Dynamically set the field (e.g., 'pest', 'disease')
+        });
+        await queryRunner.manager.save(relationRepository.target, relation);
       }
     }
   }
@@ -178,6 +247,14 @@ export class TreeService {
     }
 
     return qb.orderBy('tree.idTree', 'ASC').getRawMany();
+  }
+
+  async findProjectIdByTree(idTree: number): Promise<number> {
+    const tree = await this.treeRepository.findOne({ where: { idTree }, relations: ['project'] });
+    if (!tree) {
+      throw new NotFoundException('El árbol no existe');
+    }
+    return tree.project.idProject;
   }
 
   async findTreeById(idTree: number): Promise<ReadTreeDto> {
@@ -276,17 +353,22 @@ export class TreeService {
       longitude,
       projectId,
       photoFile,
+      removePhoto,
       ...treeData
     } = createTreeDto;
 
+    let newPhoto: string;
+    let replacedPhoto: string;
     try {
+      // Two requests editing the same tree take turns, so they don't write its defects, pests, etc. twice
+      await queryRunner.query('SELECT 1 FROM trees WHERE id_tree = $1 FOR UPDATE', [idTree]);
       const existingTree = await queryRunner.manager.findOne(Trees, {
         where: { idTree },
         relations: ['project', 'conflictTrees', 'diseaseTrees', 'interventionTrees', 'pestTrees', 'defectTrees'],
       });
 
       if (!existingTree) {
-        throw new Error('Tree not found');
+        throw new NotFoundException('El árbol no existe');
       }
 
       // Update coordinates
@@ -296,16 +378,15 @@ export class TreeService {
       }
 
       // Update project if changed
-      if (projectId) {
-        const project = await this.projectService.findProject(projectId);
-        await queryRunner.manager.update(Trees, { idTree }, { project });
+      if (projectId && projectId !== existingTree.project.idProject) {
+        existingTree.project = { idProject: projectId } as Projects;
       }
+
+      // Editing keeps the date and the duration of the original survey (the app sends a new start time every time the form is opened)
+      delete treeData.treeInfoCollectionStartTime;
 
       // Update tree data
       Object.assign(existingTree, treeData);
-
-      // Update datetime with current timestamp
-      existingTree.datetime = new Date();
 
       // Save updated tree
       const updatedTree = await queryRunner.manager.save(Trees, existingTree);
@@ -351,9 +432,12 @@ export class TreeService {
       // Handle defects
       if (createDefectsDtos?.length > 0) {
         for (const defectDto of createDefectsDtos) {
-          const entity = await this.defectRepository.findOne({
+          const entity = await queryRunner.manager.findOne(Defects, {
             where: { defectName: defectDto.defectName },
           });
+          if (!entity) {
+            throw new BadRequestException(`Defecto desconocido: ${defectDto.defectName}`);
+          }
 
           const defectTree = this.defectTreeRepository.create({
             tree: updatedTree,
@@ -365,31 +449,23 @@ export class TreeService {
           await queryRunner.manager.save(DefectTree, defectTree);
         }
       }
-      if (photoFile) {
-        const pathFile = `${PATH_TREES_PHOTOS}tree_${updatedTree.idTree}.jpg`;
-        const fileStorageService = this.fileStorageFactory.getFileStorageService();
-        const uploadResult = await fileStorageService.uploadFile(photoFile, pathFile);
-
+      if (photoFile || removePhoto) {
+        replacedPhoto = existingTree.pathPhoto;
+        newPhoto = photoFile && (await this.uploadPhoto(idTree, photoFile));
         // Don't save the entire tree object again, just update the pathPhoto column directly
-        await queryRunner.manager.update(
-          Trees,
-          { idTree: updatedTree.idTree },
-          {
-            pathPhoto: uploadResult.url,
-          },
-        );
-
-        // Update the local object without triggering a full save
-        updatedTree.pathPhoto = uploadResult.url;
+        await queryRunner.manager.update(Trees, { idTree }, { pathPhoto: newPhoto || null });
       }
       await queryRunner.commitTransaction();
-      return updatedTree.idTree;
     } catch (error) {
       await queryRunner.rollbackTransaction();
+      await this.removePhotos([newPhoto]);
       throw error;
     } finally {
       await queryRunner.release();
     }
+
+    await this.removePhotos([replacedPhoto]);
+    return idTree;
   }
 
   async removeTreeById(idTree: number): Promise<void> {
@@ -405,8 +481,9 @@ export class TreeService {
       }
       await queryRunner.manager.delete(Trees, { idTree });
 
-      const fileStorageService = this.fileStorageFactory.getFileStorageService();
-      await fileStorageService.deleteFile(`${PATH_TREES_PHOTOS}tree_${idTree}.jpg`);
+      if (tree.pathPhoto) {
+        await this.deletePhoto(tree.pathPhoto);
+      }
 
       await queryRunner.commitTransaction();
     } catch (error) {
@@ -418,21 +495,16 @@ export class TreeService {
   }
 
   async getNeighborhoodIdByUnitWork(idProject: number, idUnitWork: number) {
-    const results = await this.treeRepository
-      .createQueryBuilder('tree')
-      .leftJoinAndSelect('tree.project', 'project')
-      .leftJoinAndSelect('project.unitWork', 'unit_work')
-      .leftJoinAndSelect('tree.neighborhood', 'neighborhood')
-      .where('project.idProject = :idProject', { idProject })
-      .andWhere('unit_work.idUnitWork = :idUnitWork', { idUnitWork })
-      .select(['neighborhood.idNeighborhood AS "idNeighborhood"'])
-      .getRawOne();
+    const unitWork = await this.dataSource.getRepository(UnitWork).findOne({ where: { idUnitWork, projectId: idProject } });
+    if (!unitWork) {
+      throw new NotFoundException('La unidad de trabajo no existe en este proyecto');
+    }
 
-    return results.idNeighborhood;
+    return unitWork.neighborhoodId;
   }
 
   async getFilteredTrees(idProject: number, filters: Record<string, string[]>, neighborhoodIds?: number[]): Promise<ReadTreeDto[]> {
-    let query = this.treeRepository
+    const query = this.treeRepository
       .createQueryBuilder('tree')
       .innerJoin('tree.project', 'project')
       .leftJoinAndSelect('tree.neighborhood', 'neighborhood')
@@ -449,37 +521,36 @@ export class TreeService {
       .where('project.idProject = :idProject', { idProject });
 
     if (neighborhoodIds && neighborhoodIds.length > 0) {
-      query = query.andWhere('neighborhood.idNeighborhood IN (:...neighborhoodIds)', { neighborhoodIds });
+      query.andWhere('neighborhood.idNeighborhood IN (:...neighborhoodIds)', { neighborhoodIds });
     }
 
-    Object.keys(filters).forEach((key) => {
-      const values = filters[key];
-      if (!values || values.length === 0) return;
+    for (const [name, value] of Object.entries(filters)) {
+      const values: string[] = [].concat(value ?? []);
+      if (values.length === 0) continue;
 
-      if (['isDead', 'isMissing', 'isMovable', 'exposedRoots'].includes(key)) {
-        query = query.andWhere(`tree.${key} = :${key}`, { [key]: values[0] === 'true' });
-      } else if (['dch', 'potentialDamage', 'frequencyUse', 'risk'].includes(key)) {
-        query =
-          values.length > 1
-            ? query.andWhere(`tree.${key} IN (:...${key}vals)`, { [`${key}vals`]: values.map(Number) })
-            : query.andWhere(`tree.${key} = :${key}`, { [key]: Number(values[0]) });
-      } else if (
-        ['species', 'treeTypeName', 'windExposure', 'vigor', 'canopyDensity', 'growthSpace', 'streetMateriality', 'treeValue'].includes(key)
-      ) {
-        query =
-          values.length > 1
-            ? query.andWhere(`tree.${key} IN (:...${key}vals)`, { [`${key}vals`]: values })
-            : query.andWhere(`tree.${key} = :${key}`, { [key]: values[0] });
-      } else if (key === 'diseases') {
-        query = query.andWhere('disease.diseaseName IN (:...diseaseVals)', { diseaseVals: values });
-      } else if (key === 'pests') {
-        query = query.andWhere('pest.pestName IN (:...pestVals)', { pestVals: values });
-      } else if (key === 'conflicts') {
-        query = query.andWhere('conflict.conflictName IN (:...conflictVals)', { conflictVals: values });
-      } else if (key === 'intervention') {
-        query = query.andWhere('intervention.interventionName IN (:...interventionVals)', { interventionVals: values });
+      const relation = RELATION_FILTERS.get(name);
+      if (!relation && !TREE_FILTERS.includes(name)) {
+        throw new BadRequestException(`Filtro desconocido: ${name}`);
       }
-    });
+
+      const specified = values.filter((option) => option !== NOT_SPECIFIED);
+      const conditions: string[] = [];
+      if (relation) {
+        // In a subquery, so that the tree keeps all its interventions (pests, etc.) and not only the ones that match
+        const ofTheTree = () => query.subQuery().select('1').from(relation.entity, 'item').where('item.tree = tree.idTree');
+        const matching = ofTheTree().innerJoin(`item.${relation.field}`, 'named').andWhere(`named.${relation.field}Name IN (:...${name})`);
+        if (specified.length > 0) conditions.push(`EXISTS ${matching.getQuery()}`);
+        if (specified.length < values.length) conditions.push(`NOT EXISTS ${ofTheTree().getQuery()}`);
+      } else {
+        if (specified.length > 0) conditions.push(`tree.${name} IN (:...${name})`);
+        if (specified.length < values.length) conditions.push(`tree.${name} IS NULL`);
+      }
+
+      query.andWhere(`(${conditions.join(' OR ')})`, {
+        // The options of yes/no filters are 'Sí' and 'No'
+        [name]: BOOLEAN_FILTERS.includes(name) ? specified.map((option) => ['Sí', 'true'].includes(option)) : specified,
+      });
+    }
 
     const trees = await query.orderBy('tree.idTree', 'ASC').getMany();
 
@@ -586,7 +657,7 @@ export class TreeService {
       resultKey: 'isMovable',
       mapperType: 'booleanTruthy',
     },
-    potentialDemage: {
+    potentialDamage: {
       select: 'DISTINCT (tree.potentialDamage) AS "potentialDamage"',
       orderBy: 'tree.potentialDamage',
       resultKey: 'potentialDamage',
@@ -770,6 +841,7 @@ export class TreeService {
       .andWhere('uw.idUnitWork IS NULL')
       .select([
         'neighborhood.idNeighborhood AS "idNeighborhood"',
+        'neighborhood.neighborhoodName AS "neighborhoodName"',
         'neighborhood.numBlocksInNeighborhood AS "numBlocksInNeighborhood"',
         'COUNT(DISTINCT trees.idTree) AS "treesInNeighborhood"',
         'AVG(trees.treesInTheBlock) AS "averageTreesInBlock"',
@@ -849,17 +921,18 @@ export class TreeService {
     return Math.round(result?.treesQty ?? 0);
   }
 
-  async getSpeciesCountsPerNeighborhood(idProject: number): Promise<{ neighborhoodId: number; species: string; count: number }[]> {
+  // Includes the trees without a species (missing or dead ones), with species null
+  async getSpeciesCountsPerNeighborhood(idProject: number): Promise<{ neighborhoodId: number; species: string | null; count: number }[]> {
     const rows = await this.treeRepository
       .createQueryBuilder('tree')
       .innerJoin('tree.project', 'project')
       .innerJoin('tree.neighborhood', 'neighborhood')
       .where('project.idProject = :idProject', { idProject })
-      .andWhere('tree.treeTypeName IS NOT NULL')
       .select(['neighborhood.idNeighborhood AS "neighborhoodId"', 'tree.treeTypeName AS "species"', 'COUNT(*) AS "count"'])
       .groupBy('neighborhood.idNeighborhood')
       .addGroupBy('tree.treeTypeName')
       .orderBy('"count"', 'DESC')
+      .addOrderBy('tree.treeTypeName', 'ASC')
       .getRawMany();
     return rows.map((r) => ({ neighborhoodId: r.neighborhoodId, species: r.species, count: parseInt(r.count, 10) }));
   }
@@ -875,19 +948,33 @@ export class TreeService {
       .groupBy('neighborhood.idNeighborhood')
       .addGroupBy('tree.risk')
       .orderBy('"count"', 'DESC')
+      .addOrderBy('tree.risk', 'DESC')
       .getRawMany();
     return rows.map((r) => ({ neighborhoodId: r.neighborhoodId, risk: r.risk, count: parseInt(r.count, 10) }));
   }
 
-  async removeTreesByProjectId(idProject: number): Promise<void> {
-    const trees = await this.treeRepository
-      .createQueryBuilder('tree')
-      .innerJoin('tree.project', 'project')
-      .where('project.idProject = :idProject', { idProject })
-      .select(['tree.idTree AS "idTree"'])
-      .getRawMany();
-    for (const tree of trees) {
-      await this.treeRepository.delete(tree.idTree);
-    }
+  // The name cannot be guessed, and it is a new one every time so that browsers do not go on showing the previous photo
+  private async uploadPhoto(idTree: number, photoFile: string): Promise<string> {
+    const fileStorageService = this.fileStorageFactory.getFileStorageService();
+    const { url } = await fileStorageService.uploadFile(photoFile, `${PATH_TREES_PHOTOS}tree_${idTree}_${randomUUID()}.jpg`);
+    return url;
+  }
+
+  // S3 returns the URL of a big file with the / of the folder encoded
+  private async deletePhoto(pathPhoto: string): Promise<void> {
+    const fileName = basename(decodeURIComponent(pathPhoto));
+    await this.fileStorageFactory.getFileStorageService().deleteFile(`${PATH_TREES_PHOTOS}${fileName}`);
+  }
+
+  // The database is already saved at this point, so a photo that cannot be deleted is only reported
+  async removePhotos(pathPhotos: string[]): Promise<void> {
+    const photos = pathPhotos.filter(Boolean);
+    const results = await Promise.allSettled(photos.map((pathPhoto) => this.deletePhoto(pathPhoto)));
+
+    results.forEach((result, i) => {
+      if (result.status === 'rejected') {
+        this.logger.error(`No se pudo borrar la foto ${photos[i]}: ${result.reason?.message}`);
+      }
+    });
   }
 }

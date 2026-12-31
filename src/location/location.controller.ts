@@ -1,4 +1,4 @@
-import { Controller, Get, Post, Delete, Body, Param } from '@nestjs/common';
+import { Controller, Get, Post, Delete, Body, Param, ParseIntPipe } from '@nestjs/common';
 import { ApiOperation, ApiTags } from '@nestjs/swagger';
 import { LocationService } from './location.service';
 import { CreateNeighborhoodDto } from '../user/dto/create-neighborhood.dto';
@@ -38,7 +38,7 @@ export class LocationController {
   @ApiOperation({ summary: 'Elimina un barrio por ID (solo si no tiene unidades de trabajo)' })
   @Roles('administrador')
   @Delete('neighborhood/:idNeighborhood')
-  async removeNeighborhoodById(@Param('idNeighborhood') idNeighborhood: number) {
+  async removeNeighborhoodById(@Param('idNeighborhood', ParseIntPipe) idNeighborhood: number) {
     return this.locationService.removeNeighborhoodById(idNeighborhood);
   }
 }

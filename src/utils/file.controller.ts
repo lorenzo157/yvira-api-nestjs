@@ -2,12 +2,11 @@ import { Controller, Get, Param, Res, NotFoundException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { Response } from 'express';
 import { EnvVars } from '../config-loader';
-import { Public } from '../auth/public.decorator';
 import * as fs from 'fs';
 import * as path from 'path';
 import * as mime from 'mime-types';
 
-@Public()
+// It needs a session: the web sends it in the cookie and the app in the Authorization header
 @Controller('api/files')
 export class FileController {
   private readonly storagePath: string;
@@ -43,8 +42,8 @@ export class FileController {
       const mimeType = mime.lookup(fullPath) || 'application/octet-stream';
       res.set('Content-Type', mimeType);
 
-      // Set cache headers for better performance
-      res.set('Cache-Control', 'public, max-age=31536000'); // 1 year
+      // Each photo has its own name, so it never changes. Private: only the browser of the user can keep it
+      res.set('Cache-Control', 'private, max-age=31536000, immutable'); // 1 year
 
       // Stream the file
       const fileStream = fs.createReadStream(fullPath);

@@ -1,21 +1,21 @@
 import { IsEmail, IsNotEmpty, IsOptional, IsString } from 'class-validator';
+import { IsHeightMeters } from './height-meters.decorator';
+import { IsNewPassword } from './new-password.decorator';
 
 export class CreateUserDto {
-  @IsNotEmpty()
+  @IsNotEmpty({ message: 'Falta el nombre' })
   @IsString()
   firstName: string;
 
-  @IsNotEmpty()
+  @IsNotEmpty({ message: 'Falta el apellido' })
   @IsString()
   lastName: string;
 
-  @IsNotEmpty()
-  @IsEmail()
+  @IsEmail({}, { message: 'El email no es válido' })
   @IsString()
   email: string;
 
-  @IsNotEmpty()
-  @IsString()
+  @IsNewPassword()
   password: string;
 
   @IsOptional()
@@ -26,18 +26,18 @@ export class CreateUserDto {
   @IsString()
   address?: string;
 
-  @IsNotEmpty()
-  heightMeters?: number;
+  @IsHeightMeters()
+  heightMeters: number;
 
-  @IsNotEmpty()
+  @IsNotEmpty({ message: 'Falta la ciudad' })
   @IsString()
   cityName: string;
 
-  @IsNotEmpty()
+  @IsNotEmpty({ message: 'Falta la provincia' })
   @IsString()
   provinceName: string;
 
-  @IsNotEmpty()
+  @IsNotEmpty({ message: 'Falta el rol' })
   @IsString()
   roleName: string;
 }

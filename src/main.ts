@@ -1,9 +1,11 @@
 import { SwaggerModule, DocumentBuilder } from '@nestjs/swagger';
-import { ValidationPipe, Logger } from '@nestjs/common';
+import { ForbiddenException, ValidationPipe, Logger } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
 import { AppModule } from './app.module';
-import { urlencoded, json } from 'express';
+import { json } from 'express';
 import * as cookieParser from 'cookie-parser';
+import { AuthService } from './auth/auth.service';
+import { treeBodyParser } from './tree/tree-body-parser';
 
 async function bootstrap() {
   const app = await NestFactory.create(AppModule);
@@ -31,7 +33,7 @@ async function bootstrap() {
       if (!origin || allowedOrigins.includes(origin)) {
         callback(null, true);
       } else {
-        callback(new Error(`CORS: origin ${origin} not allowed`));
+        callback(new ForbiddenException(`CORS: origin ${origin} not allowed`));
       }
     },
     methods: 'GET,POST,PUT,PATCH,DELETE',
@@ -39,7 +41,8 @@ async function bootstrap() {
     credentials: true,
   });
 
-  app.useGlobalPipes(new ValidationPipe());
+  // whitelist: fields not declared in the DTO are dropped (e.g. an id that would overwrite another record)
+  app.useGlobalPipes(new ValidationPipe({ whitelist: true, transform: true }));
 
   const config = new DocumentBuilder()
     .setTitle('Wooded Project')
@@ -50,8 +53,8 @@ async function bootstrap() {
   const document = SwaggerModule.createDocument(app, config);
   SwaggerModule.setup('api', app, document);
 
-  app.use(json({ limit: '50mb' }));
-  app.use(urlencoded({ extended: true, limit: '10mb' }));
+  app.use(treeBodyParser(app.get(AuthService)));
+  app.use(json({ limit: '1mb' }));
 
   await app.listen(3000);
 }

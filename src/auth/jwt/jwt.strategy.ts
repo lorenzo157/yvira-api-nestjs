@@ -1,10 +1,11 @@
-import { Injectable, UnauthorizedException } from '@nestjs/common';
+import { Injectable } from '@nestjs/common';
 import { PassportStrategy } from '@nestjs/passport';
-import { Strategy, ExtractJwt } from 'passport-jwt';
-import { AuthService } from '../auth.service';
+import { Strategy } from 'passport-jwt';
+import { AuthService, TokenPayload } from '../auth.service';
 import { ConfigService } from '@nestjs/config';
 import { EnvVars } from '../../config-loader';
-import { Request } from 'express';
+import { Session } from '../auth-request';
+import { tokenFromRequest } from './token-from-request';
 
 @Injectable()
 export class JwtStrategy extends PassportStrategy(Strategy) {
@@ -13,31 +14,14 @@ export class JwtStrategy extends PassportStrategy(Strategy) {
     private readonly configService: ConfigService,
   ) {
     super({
-      jwtFromRequest: (req: Request) => {
-        // Web: check httpOnly cookie first
-        if (req?.cookies?.access_token) {
-          return req.cookies.access_token;
-        }
-        // Mobile: fall back to Authorization Bearer header
-        return ExtractJwt.fromAuthHeaderAsBearerToken()(req);
-      },
+      jwtFromRequest: tokenFromRequest,
       secretOrKey: configService.get(EnvVars.secretKey),
       ignoreExpiration: false,
       passReqToCallback: false,
     });
   }
 
-  async validate(payload: any): Promise<any> {
-    const user = await this.authService.validateUserById(+payload.idUser);
-
-    if (!user) {
-      throw new UnauthorizedException();
-    }
-
-    return {
-      idUser: user.idUser,
-      firstName: user.firstName,
-      role: user.role,
-    };
+  async validate(payload: TokenPayload): Promise<Session> {
+    return this.authService.validateSession(payload);
   }
 }

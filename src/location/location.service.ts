@@ -77,7 +77,7 @@ export class LocationService {
     });
 
     if (!city) {
-      throw new BadRequestException('City not found');
+      throw new BadRequestException('La ciudad no existe en esa provincia');
     }
 
     const newNeighborhood = await this.neighborhoodRepository.save({
@@ -104,11 +104,11 @@ export class LocationService {
     });
 
     if (!neighborhood) {
-      throw new NotFoundException('Neighborhood not found');
+      throw new NotFoundException('El barrio no existe');
     }
 
     if (neighborhood.unitWorks?.length > 0) {
-      throw new BadRequestException('Cannot delete neighborhood: it has associated unit works');
+      throw new BadRequestException('No se puede eliminar el barrio: tiene unidades de trabajo');
     }
 
     const treeCount = await this.neighborhoodRepository
@@ -118,7 +118,7 @@ export class LocationService {
       .getCount();
 
     if (treeCount > 0) {
-      throw new BadRequestException('Cannot delete neighborhood: it has associated trees');
+      throw new BadRequestException('No se puede eliminar el barrio: tiene árboles cargados');
     }
 
     await this.neighborhoodRepository.delete(idNeighborhood);

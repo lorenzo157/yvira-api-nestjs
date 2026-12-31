@@ -8,10 +8,15 @@ import { UserModule } from '../user/user.module';
 import { PassportModule } from '@nestjs/passport';
 import { LocalStrategy } from './local/local.strategy';
 import { EnvVars } from '../config-loader';
+import { TypeOrmModule } from '@nestjs/typeorm';
+import { ClosedSession } from './entities/ClosedSession';
+import { LoginAttempts } from './login-attempts';
+
 @Module({
   imports: [
     forwardRef(() => UserModule),
     PassportModule,
+    TypeOrmModule.forFeature([ClosedSession]),
     ConfigModule.forRoot(),
     JwtModule.registerAsync({
       imports: [ConfigModule],
@@ -22,7 +27,7 @@ import { EnvVars } from '../config-loader';
       }),
     }),
   ],
-  providers: [AuthService, LocalStrategy, JwtStrategy],
+  providers: [AuthService, LoginAttempts, LocalStrategy, JwtStrategy],
   controllers: [AuthController],
   exports: [AuthService],
 })

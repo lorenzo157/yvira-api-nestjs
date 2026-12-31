@@ -1,6 +1,6 @@
 import { BadRequestException, forwardRef, Inject, Injectable, NotFoundException } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository } from 'typeorm';
+import { Not, Raw, Repository } from 'typeorm';
 import { Users } from './entities/Users';
 import { UpdateUserDto } from './dto/update-user.dto';
 import { CreateUserDto } from './dto/create-user.dto';
@@ -8,6 +8,9 @@ import { Cities } from '../location/entities/Cities';
 import { ReadUserDto } from './dto/read-user.dto';
 import { Roles } from './entities/Roles';
 import { AuthService } from '../auth/auth.service';
+
+// Juan@x.com and juan@x.com are the same account
+const sameEmail = (email: string) => Raw((column) => `LOWER(${column}) = LOWER(:email)`, { email: email.trim() });
 
 @Injectable()
 export class UserService {
@@ -17,13 +20,13 @@ export class UserService {
     @InjectRepository(Roles) private roleRepository: Repository<Roles>,
     @Inject(forwardRef(() => AuthService)) private readonly authService: AuthService,
   ) {}
-  async createUser(createUserDto: CreateUserDto): Promise<Users | boolean> {
+  async createUser(createUserDto: CreateUserDto): Promise<boolean> {
     const { email, password, provinceName, cityName, roleName, ...userData } = createUserDto;
 
     // Check if the email is already in use
-    const existingUser = await this.userRepository.findOne({ where: { email: email } });
+    const existingUser = await this.userRepository.findOne({ where: { email: sameEmail(email) } });
     if (existingUser) {
-      throw new BadRequestException('Email already in use');
+      throw new BadRequestException('Ya existe un usuario con ese email');
     }
 
     const city = await this.cityRepository.findOne({
@@ -31,12 +34,12 @@ export class UserService {
       relations: ['province'],
     });
     if (!city) {
-      throw new BadRequestException('City not found in the specified province');
+      throw new BadRequestException('La ciudad no existe en esa provincia');
     }
 
     const role = await this.roleRepository.findOne({ where: { roleName: roleName } });
     if (!role) {
-      throw new BadRequestException('Role not found');
+      throw new BadRequestException('El rol no existe');
     }
 
     // Hash the password
@@ -51,13 +54,16 @@ export class UserService {
       role: role,
     });
 
-    const save = this.userRepository.save(newUser);
-    if (!save) return null;
-    else return true;
+    await this.userRepository.save(newUser);
+    return true;
   }
 
   async findByEmail(email: string): Promise<Users | undefined> {
-    return this.userRepository.findOne({ where: { email } });
+    return this.userRepository.findOne({ where: { email: sameEmail(email) }, relations: ['role'] });
+  }
+
+  async findWithRole(idUser: number): Promise<Users | null> {
+    return this.userRepository.findOne({ where: { idUser }, relations: ['role'] });
   }
 
   async findUsers(search?: string): Promise<ReadUserDto[]> {
@@ -147,17 +153,23 @@ export class UserService {
   async removeUserById(idUser: number) {
     const user = await this.userRepository.findOne({
       where: { idUser },
-      relations: ['projects', 'projectUsers'],
+      relations: ['projects', 'projectUsers', 'role'],
     });
 
-    if (!user) return null;
+    if (!user) {
+      throw new NotFoundException('El usuario no existe');
+    }
+
+    if (user.role?.roleName === 'administrador') {
+      await this.checkOtherAdminExists(idUser);
+    }
 
     if (user.projects?.length > 0) {
-      throw new BadRequestException('Cannot delete user: user has created projects');
+      throw new BadRequestException('No se puede eliminar: el usuario creó proyectos');
     }
 
     if (user.projectUsers?.length > 0) {
-      throw new BadRequestException('Cannot delete user: user is assigned to one or more projects');
+      throw new BadRequestException('No se puede eliminar: el usuario está asignado a proyectos');
     }
 
     await this.userRepository.delete({ idUser });
@@ -168,25 +180,35 @@ export class UserService {
     const user = await this.findUserById(idUser);
 
     if (!user) {
-      throw new NotFoundException('User not found');
+      throw new NotFoundException('El usuario no existe');
     }
 
     const { firstName, lastName, email, phoneNumber, address, heightMeters, cityName, provinceName, roleName, password } = updateUserDto;
 
-    const city = await this.cityRepository.findOne({
-      where: { cityName, province: { provinceName } },
-      relations: ['province'],
-    });
+    // What is not sent stays as it was
+    const changesCity = Boolean(cityName || provinceName);
+    const city =
+      changesCity &&
+      (await this.cityRepository.findOne({
+        where: { cityName: cityName || user.cityName, province: { provinceName: provinceName || user.provinceName } },
+        relations: ['province'],
+      }));
 
-    if (!city) {
-      throw new BadRequestException('City not found in the specified province');
+    if (changesCity && !city) {
+      throw new BadRequestException('La ciudad no existe en esa provincia');
     }
 
-    const role = await this.roleRepository.findOne({
-      where: { roleName },
-    });
-    if (!role) {
-      throw new BadRequestException('Role not found');
+    const role = roleName && (await this.roleRepository.findOne({ where: { roleName } }));
+    if (roleName && !role) {
+      throw new BadRequestException('El rol no existe');
+    }
+
+    if (role && user.roleName === 'administrador' && role.roleName !== 'administrador') {
+      await this.checkOtherAdminExists(idUser);
+    }
+
+    if (email && (await this.userRepository.exists({ where: { email: sameEmail(email), idUser: Not(idUser) } }))) {
+      throw new BadRequestException('Ya existe un usuario con ese email');
     }
 
     const hashedPassword = password ? await this.authService.hashPassword(password) : null;
@@ -196,20 +218,29 @@ export class UserService {
       ...(lastName && { lastName }),
       ...(email && { email }),
       ...(hashedPassword && { password: hashedPassword }),
-      ...(address && { address }),
+      // Optional data: sending it empty deletes it
+      ...(address !== undefined && { address: address || null }),
       ...(heightMeters !== undefined && { heightMeters }),
       ...(city && { city }),
       ...(role && { role }),
-      ...(phoneNumber && { phoneNumber }),
+      ...(phoneNumber !== undefined && { phoneNumber: phoneNumber || null }),
     };
 
     const result = await this.userRepository.update(idUser, partialUpdate);
 
     if (result.affected === 0) {
-      throw new NotFoundException('Invalid update');
+      throw new NotFoundException('El usuario no existe');
     }
 
     return result;
+  }
+
+  // Without an administrator nobody could manage the users again
+  private async checkOtherAdminExists(idUser: number) {
+    const exists = await this.userRepository.exists({ where: { idUser: Not(idUser), role: { roleName: 'administrador' } } });
+    if (!exists) {
+      throw new BadRequestException('Es el único administrador: primero hay que crear otro');
+    }
   }
 
   async findAllRoles() {

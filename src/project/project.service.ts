@@ -1,6 +1,6 @@
-import { ForbiddenException, HttpStatus, Inject, Injectable, NotFoundException, forwardRef } from '@nestjs/common';
+import { BadRequestException, ForbiddenException, HttpStatus, Inject, Injectable, NotFoundException, forwardRef } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository } from 'typeorm';
+import { IsNull, Not, Repository } from 'typeorm';
 import { Projects } from './entities/Projects';
 import { ReadProjectDto } from './dto/read-project.dto';
 import { CreateProjectDto } from './dto/create-project.dto';
@@ -11,6 +11,9 @@ import { ReadUserDto } from '../user/dto/read-user.dto';
 import { UserService } from '../user/user.service';
 import { TreeService } from '../tree/tree.service';
 import { UnitWorkService } from '../unitwork/unitwork.service';
+import { Trees } from '../tree/entities/Trees';
+import { UnitWork } from '../unitwork/entities/UnitWork';
+
 @Injectable()
 export class ProjectService {
   constructor(
@@ -29,13 +32,13 @@ export class ProjectService {
     });
 
     if (!city) {
-      return 'Invalid city or province';
+      throw new BadRequestException('La ciudad no existe en esa provincia');
     }
 
     const user = await this.userService.findUserById(createProjectDto.userId);
 
     if (!user) {
-      return 'Invalid idUser';
+      throw new BadRequestException('El usuario no existe');
     }
 
     const newProject = this.projectRepository.create({
@@ -48,7 +51,7 @@ export class ProjectService {
       projectType: createProjectDto.projectType,
     });
 
-    this.projectRepository.save(newProject);
+    await this.projectRepository.save(newProject);
 
     return {
       statusCode: HttpStatus.OK,
@@ -56,13 +59,7 @@ export class ProjectService {
     };
   }
 
-  async findAllAssignedProjectsToUser(idUser: number): Promise<ReadProjectDto[] | string> {
-    const user = await this.userService.findUserById(idUser);
-
-    if (!user) {
-      return 'Invalid idUser';
-    }
-
+  async findAllAssignedProjectsToUser(idUser: number): Promise<ReadProjectDto[]> {
     const projects = await this.projectUserRepository
       .createQueryBuilder('project_user')
       .innerJoinAndSelect('project_user.project', 'project')
@@ -169,9 +166,10 @@ export class ProjectService {
   }
 
   async assignUserToProject(idProject: number, idUser: number) {
-    // Objects for Project and User with given ids
-    const project = await this.projectRepository.findOne({ where: { idProject: idProject } });
     const user = await this.userService.findUserById(idUser);
+    if (!user) {
+      throw new NotFoundException('El usuario no existe');
+    }
 
     const inserted = await this.projectUserRepository.findOne({
       where: {
@@ -180,36 +178,11 @@ export class ProjectService {
       },
     });
 
-    let returnString: string;
-
-    // Valid Project and User?
-
-    if (!project) {
-      returnString = 'Invalid project';
-    } else {
-      if (!user) {
-        returnString = 'Invalid user';
-      } else {
-        if (inserted) {
-          returnString = 'Alredy inserted';
-        } else {
-          const ProjectUser = this.projectUserRepository.create({
-            projectId: idProject,
-            userId: idUser,
-          });
-          return await this.projectUserRepository.save(ProjectUser);
-        }
-      }
-    }
-    return returnString;
+    // Assigning again someone who is already in the project is not an error
+    return inserted ?? this.projectUserRepository.save({ projectId: idProject, userId: idUser });
   }
 
   async removeUserFromProject(idProject: number, idUser: number) {
-    const user = await this.userService.findUserById(idUser);
-    const project = this.findProject(idProject);
-    if (!user || !project) {
-      return null;
-    }
     return this.projectUserRepository.delete({ projectId: idProject, userId: idUser });
   }
 
@@ -217,7 +190,7 @@ export class ProjectService {
     const entity = await this.projectRepository.findOne({ where: { idProject }, relations: ['city'] });
 
     if (!entity) {
-      return null;
+      throw new NotFoundException('El proyecto no existe');
     }
 
     const { projectName, projectDescription, startDate, endDate, cityName, provinceName } = updateProjectDto;
@@ -228,7 +201,7 @@ export class ProjectService {
         relations: ['province'],
       });
       if (!city) {
-        throw new NotFoundException('City or province not found');
+        throw new NotFoundException('La ciudad no existe en esa provincia');
       }
       entity.city = city;
     }
@@ -236,7 +209,8 @@ export class ProjectService {
     if (projectName) entity.projectName = projectName;
     if (projectDescription) entity.projectDescription = projectDescription;
     if (startDate) entity.startDate = startDate;
-    if (endDate) entity.endDate = endDate;
+    // null removes the end date
+    if (endDate !== undefined) entity.endDate = endDate;
 
     return this.projectRepository.save(entity);
   }
@@ -268,23 +242,25 @@ export class ProjectService {
   }
 
   async removeProjectById(idProject: number) {
-    const project = await this.findProject(idProject);
-    if (!project) {
-      return 'Invalid idProject';
-    }
-    const projectUser = await this.projectUserRepository.findOne({ where: { projectId: idProject } });
-    if (projectUser) {
-      // Delete association project-user
-      this.projectUserRepository.delete({ project: { idProject } });
-    }
-    await this.treeService.removeTreesByProjectId(idProject);
+    // All or nothing: if something fails, the project stays complete
+    const { result, treesWithPhoto } = await this.projectRepository.manager.transaction(async (manager) => {
+      const treesWithPhoto = await manager.find(Trees, {
+        where: { project: { idProject }, pathPhoto: Not(IsNull()) },
+        select: { idTree: true, pathPhoto: true },
+      });
+      await manager.delete(ProjectUser, { projectId: idProject });
+      await manager.delete(Trees, { project: { idProject } });
+      await manager.delete(UnitWork, { projectId: idProject });
+      return { result: await manager.delete(Projects, idProject), treesWithPhoto };
+    });
 
-    await this.unitWorkService.removeUnitWorksByProjectId(idProject);
+    await this.treeService.removePhotos(treesWithPhoto.map((tree) => tree.pathPhoto));
 
-    return await this.projectRepository.delete(idProject);
+    return result;
   }
 
-  async findProject(idProject: number, idUser?: number, role?: string): Promise<ReadProjectDto | null> {
+  // Throws if the project does not exist or, when the user is given, if they have no access to it
+  async findProject(idProject: number, idUser?: number, role?: string): Promise<ReadProjectDto> {
     const qb = this.projectRepository
       .createQueryBuilder('project')
       .innerJoinAndSelect('project.city', 'city')
@@ -313,7 +289,7 @@ export class ProjectService {
       if (role === 'gestor' || role === 'inspector') {
         throw new ForbiddenException('No tienes acceso a este proyecto');
       }
-      return null;
+      throw new NotFoundException('El proyecto no existe');
     }
 
     return Object.assign(new ReadProjectDto(), {

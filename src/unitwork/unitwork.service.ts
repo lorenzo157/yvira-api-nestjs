@@ -1,4 +1,4 @@
-import { Inject, Injectable, NotFoundException, forwardRef } from '@nestjs/common';
+import { BadRequestException, Inject, Injectable, NotFoundException, forwardRef } from '@nestjs/common';
 import { CreateCampaignDto } from './dto/create-campaign.dto';
 import { UpdateCampaignDto } from './dto/update-campaign.dto';
 import { UnitWork } from './entities/UnitWork';
@@ -10,6 +10,8 @@ import { ReadCampaignDto } from './dto/read-campaign.dto';
 import { SampleDataDto } from './dto/sample-data.dto';
 import { ReadFilterDto } from '../project/dto/read-filter.dto';
 import { TreeService } from '../tree/tree.service';
+import { WORK_FIELDS, WorkField } from './work-fields';
+
 @Injectable()
 export class UnitWorkService {
   private sampleDataDto: SampleDataDto;
@@ -42,6 +44,24 @@ export class UnitWorkService {
       openingsPotPercentage: 0,
       advancedInspectionsPercentage: 0,
     };
+  }
+
+  // A campaign has no project of its own: it is the project of its unit work
+  async findProjectIdByUnitWork(idUnitWork: number): Promise<number> {
+    const unitWork = await this.unitWorkRepository.findOne({ where: { idUnitWork }, relations: ['unitWork_2'] });
+    const idProject = unitWork?.projectId ?? unitWork?.unitWork_2?.projectId;
+    if (!idProject) {
+      throw new NotFoundException('La unidad de trabajo o la campaña no existe');
+    }
+    return idProject;
+  }
+
+  private async findNeighborhoodId(idUnitWork: number): Promise<number> {
+    const unitWork = await this.unitWorkRepository.findOne({ where: { idUnitWork } });
+    if (!unitWork?.neighborhoodId) {
+      throw new NotFoundException('La unidad de trabajo no existe');
+    }
+    return unitWork.neighborhoodId;
   }
 
   async findAllUnitWorksByIdProject(idProject: number): Promise<ReadUnitWorkDto[]> {
@@ -157,7 +177,7 @@ export class UnitWorkService {
       .getRawOne();
 
     if (!unitWork) {
-      throw new NotFoundException('UnitWork not found');
+      throw new NotFoundException('La unidad de trabajo no existe');
     }
 
     return {
@@ -195,29 +215,35 @@ export class UnitWorkService {
   async generateUnitWorksToProject(idProject: number) {
     const neighborhoods = await this.treeService.getNeighborhoodsByProject(idProject);
 
+    // The estimate multiplies by this average: without it every work would be 0
+    const withoutAverage = neighborhoods.filter((neighborhood) => !Number(neighborhood.averageTreesInBlock));
+    if (withoutAverage.length > 0) {
+      const names = withoutAverage.map((neighborhood) => neighborhood.neighborhoodName).join(', ');
+      throw new BadRequestException(
+        `Falta cargar "árboles en la manzana" en al menos un árbol de cada barrio. Barrios sin ese dato: ${names}`,
+      );
+    }
+
+    // Counted before the transaction, which must not ask for another connection while it holds one
+    const interventionCounts = await Promise.all(
+      neighborhoods.map(({ idNeighborhood, numBlocksInNeighborhood, treesInNeighborhood, averageTreesInBlock }) =>
+        this.treeService.countAllInterventionsByNeighborhood(
+          idProject,
+          idNeighborhood,
+          treesInNeighborhood,
+          // avg(treesInTheBlock) * numBlocksInNeighborhood = estimated total trees in neighborhood
+          averageTreesInBlock * numBlocksInNeighborhood,
+        ),
+      ),
+    );
+
     const queryRunner = this.dataSource.createQueryRunner();
     await queryRunner.connect();
     await queryRunner.startTransaction();
 
     try {
-      for (const neighborhood of neighborhoods) {
-        const { idNeighborhood, numBlocksInNeighborhood, treesInNeighborhood, averageTreesInBlock } = neighborhood;
-
-        if (!treesInNeighborhood) {
-          throw new Error(`No trees found for neighborhood ID: ${idNeighborhood}`);
-        }
-
-        // avg(treesInTheBlock) * numBlocksInNeighborhood = estimated total trees in neighborhood
-        console.log(' averageTreesInBlock:', averageTreesInBlock);
-        const estimatedTotalTreesInNeighborhood = averageTreesInBlock * numBlocksInNeighborhood;
-        console.log(' estimatedTotalTreesInNeighborhood:', estimatedTotalTreesInNeighborhood);
-
-        const ic = await this.treeService.countAllInterventionsByNeighborhood(
-          idProject,
-          idNeighborhood,
-          treesInNeighborhood,
-          estimatedTotalTreesInNeighborhood,
-        );
+      for (const [i, { idNeighborhood }] of neighborhoods.entries()) {
+        const ic = interventionCounts[i];
 
         const newUnitWork = queryRunner.manager.create(UnitWork, {
           projectId: idProject,
@@ -265,7 +291,7 @@ export class UnitWorkService {
     });
 
     if (!unitwork) {
-      return null;
+      throw new NotFoundException('La unidad de trabajo no existe');
     }
 
     const newCampaign = this.unitWorkRepository.create({
@@ -275,72 +301,39 @@ export class UnitWorkService {
     return this.unitWorkRepository.save(newCampaign);
   }
 
+  // The received amounts are added to what the campaign already has
   async updateCampaignById(idCampaign: number, updateCampaignDto: UpdateCampaignDto) {
     const campaign = await this.unitWorkRepository.findOne({
       where: { idUnitWork: idCampaign },
+      relations: ['unitWork_2'],
     });
 
-    if (!campaign) {
-      throw new NotFoundException('Campaign not found');
+    if (!campaign?.unitWork_2) {
+      throw new NotFoundException('La campaña no existe');
     }
 
-    const {
-      campaignDescription,
-      pruningTraining,
-      pruningSanitary,
-      pruningHeightReduction,
-      pruningBranchThinning,
-      pruningSignClearing,
-      pruningPowerLineClearing,
-      pruningRootDeflectors,
-      cabling,
-      fastening,
-      propping,
-      permeableSurfaceIncreases,
-      moveTarget,
-      restrictAccess,
-      fertilizations,
-      descompression,
-      drains,
-      extractions,
-      plantations,
-      openingsPot,
-      advancedInspections,
-    } = updateCampaignDto;
+    const remaining = await this.calculateDataOfUnitWorkThroughCampaigns(campaign.unitWork_2.idUnitWork);
 
-    const add = (current: number, increment: number): number => {
-      if (!increment) return current;
-      return (current || 0) + increment;
-    };
+    const changes: Partial<UnitWork> = {};
+    if (updateCampaignDto.campaignDescription !== undefined) {
+      changes.campaignDescription = updateCampaignDto.campaignDescription;
+    }
 
-    const partialUpdate = {
-      campaignDescription,
-      pruningTraining: add(campaign.pruningTraining, pruningTraining),
-      pruningSanitary: add(campaign.pruningSanitary, pruningSanitary),
-      pruningHeightReduction: add(campaign.pruningHeightReduction, pruningHeightReduction),
-      pruningBranchThinning: add(campaign.pruningBranchThinning, pruningBranchThinning),
-      pruningSignClearing: add(campaign.pruningSignClearing, pruningSignClearing),
-      pruningPowerLineClearing: add(campaign.pruningPowerLineClearing, pruningPowerLineClearing),
-      pruningRootDeflectors: add(campaign.pruningRootDeflectors, pruningRootDeflectors),
-      cabling: add(campaign.cabling, cabling),
-      fastening: add(campaign.fastening, fastening),
-      propping: add(campaign.propping, propping),
-      permeableSurfaceIncreases: add(campaign.permeableSurfaceIncreases, permeableSurfaceIncreases),
-      moveTarget: add(campaign.moveTarget, moveTarget),
-      restrictAccess: add(campaign.restrictAccess, restrictAccess),
-      fertilizations: add(campaign.fertilizations, fertilizations),
-      descompression: add(campaign.descompression, descompression),
-      drains: add(campaign.drains, drains),
-      extractions: add(campaign.extractions, extractions),
-      plantations: add(campaign.plantations, plantations),
-      openingsPot: add(campaign.openingsPot, openingsPot),
-      advancedInspections: add(campaign.advancedInspections, advancedInspections),
-    };
+    for (const [field, label] of Object.entries(WORK_FIELDS) as [WorkField, string][]) {
+      const amount = updateCampaignDto[field];
+      if (!amount) continue;
 
-    const result = await this.unitWorkRepository.update(idCampaign, partialUpdate);
+      if (amount > 0 && amount > remaining[field]) {
+        throw new BadRequestException(`${label}: se quisieron agregar ${amount} y faltan ${Math.max(remaining[field], 0)}`);
+      }
+      if (campaign[field] + amount < 0) {
+        throw new BadRequestException(`${label}: se quisieron restar ${-amount} y la campaña tiene ${campaign[field]}`);
+      }
+      changes[field] = campaign[field] + amount;
+    }
 
-    if (result.affected === 0) {
-      throw new NotFoundException('Invalid update');
+    if (Object.keys(changes).length > 0) {
+      await this.unitWorkRepository.update(idCampaign, changes);
     }
 
     return this.unitWorkRepository.findOne({ where: { idUnitWork: idCampaign } });
@@ -409,33 +402,13 @@ export class UnitWorkService {
       relations: ['neighborhood'],
     });
 
+    if (!unitWork?.neighborhood) {
+      throw new NotFoundException('La unidad de trabajo no existe');
+    }
+
     const campaigns = await this.findAllCampaignsByUnitWork(idUnitWork);
 
-    type NumericField = keyof Omit<ReadCampaignDto, 'idUnitWork' | 'campaignDescription'>;
-    const numericFields: NumericField[] = [
-      'pruningTraining',
-      'pruningSanitary',
-      'pruningHeightReduction',
-      'pruningBranchThinning',
-      'pruningSignClearing',
-      'pruningPowerLineClearing',
-      'pruningRootDeflectors',
-      'cabling',
-      'fastening',
-      'propping',
-      'permeableSurfaceIncreases',
-      'restrictAccess',
-      'moveTarget',
-      'fertilizations',
-      'descompression',
-      'drains',
-      'extractions',
-      'plantations',
-      'openingsPot',
-      'advancedInspections',
-    ];
-
-    const remaining = (field: NumericField) => unitWork[field] - campaigns.reduce((sum, c) => sum + c[field], 0);
+    const remaining = (field: WorkField) => unitWork[field] - campaigns.reduce((sum, c) => sum + c[field], 0);
 
     return {
       idUnitWork: unitWork.idUnitWork,
@@ -443,7 +416,7 @@ export class UnitWorkService {
       neighborhoodId: unitWork.neighborhoodId,
       neighborhoodName: unitWork.neighborhood.neighborhoodName,
       campaignDescription: unitWork.campaignDescription,
-      ...Object.fromEntries(numericFields.map((f) => [f, remaining(f)])),
+      ...Object.fromEntries((Object.keys(WORK_FIELDS) as WorkField[]).map((f) => [f, remaining(f)])),
     } as ReadUnitWorkDto;
   }
 
@@ -488,6 +461,8 @@ export class UnitWorkService {
         'unit_work.propping AS "propping"',
         'unit_work.fastening AS "fastening"',
         'unit_work.permeableSurfaceIncreases AS "permeableSurfaceIncreases"',
+        'unit_work.moveTarget AS "moveTarget"',
+        'unit_work.restrictAccess AS "restrictAccess"',
         'unit_work.fertilizations AS "fertilizations"',
         'unit_work.descompression AS "descompression"',
         'unit_work.drains AS "drains"',
@@ -500,7 +475,7 @@ export class UnitWorkService {
       .getRawOne();
 
     if (!campaign) {
-      return null;
+      throw new NotFoundException('La campaña no existe');
     }
 
     const campaignDto: ReadCampaignDto = {
@@ -531,22 +506,11 @@ export class UnitWorkService {
   }
 
   async removeCampaignById(idCampaign: number) {
-    const campaign = this.unitWorkRepository.findOne({ where: { idUnitWork: idCampaign } });
-    if (!campaign) {
-      return null;
-    }
     return this.unitWorkRepository.delete(idCampaign);
   }
 
   async getTreesQtyPopulationInNeighborhoodUW(idUnitWork: number, idProject: number) {
-    const result = await this.unitWorkRepository
-      .createQueryBuilder('unit_work')
-      .where('unit_work.idUnitWork = :idUnitWork', { idUnitWork })
-      .andWhere('unit_work.unitWork_2 is null')
-      .select(['unit_work.neighborhoodId AS "idNeighborhood"'])
-      .getRawOne();
-
-    return this.getTreesQtyPopulationInNeighborhood(result.idNeighborhood, idProject);
+    return this.getTreesQtyPopulationInNeighborhood(await this.findNeighborhoodId(idUnitWork), idProject);
   }
 
   // Obtain the total quantity of trees in the neighborhood (or unit_work)
@@ -554,12 +518,8 @@ export class UnitWorkService {
     const meanOfTreesInBlockByNeighborhood = await this.treeService.getMeanTreesInBlock(idProject, idNeighborhood);
 
     const numBlocksInNeighborhood = await this.treeService.getNumBlocksInNeighborhood(idProject, idNeighborhood);
-    if (numBlocksInNeighborhood === null) {
-      throw new Error(`No se encontraron datos para idNeighborhood: ${idNeighborhood}, idProject: ${idProject}`);
-    }
-
-    if (!numBlocksInNeighborhood) {
-      throw new Error(`El campo 'numBlocksInNeighborhood' es null o no existe en la base de datos`);
+    if (!numBlocksInNeighborhood || !Number(meanOfTreesInBlockByNeighborhood)) {
+      throw new BadRequestException('El barrio no tiene cargada la cantidad de manzanas o los "árboles en la manzana" de sus árboles');
     }
 
     const neighborhoodPopulation = numBlocksInNeighborhood * meanOfTreesInBlockByNeighborhood;
@@ -568,18 +528,7 @@ export class UnitWorkService {
   }
 
   async calculateStandardDeviation(idProject: number, idUnitWork: number) {
-    const result = await this.unitWorkRepository
-      .createQueryBuilder('unit_work')
-      .where('unit_work.idUnitWork = :idUnitWork', { idUnitWork })
-      .andWhere('unit_work.unitWork_2 is null')
-      .select(['unit_work.neighborhoodId AS "neighborhoodId"'])
-      .getRawOne();
-
-    if (!result || typeof result.neighborhoodId !== 'number') {
-      throw new Error(`No se encontró un barrio asociado a la unidad de trabajo con ID ${idUnitWork}`);
-    }
-
-    const neighborhoodId = result.neighborhoodId;
+    const neighborhoodId = await this.findNeighborhoodId(idUnitWork);
 
     const stDevOfSample = await this.calculateStandardDeviationOfSample(idProject, neighborhoodId);
     const treeQtyOfSample = await this.treeService.countTreesInNeighborhood(idProject, neighborhoodId);
@@ -589,14 +538,9 @@ export class UnitWorkService {
   }
 
   async getMeanOfTreesInBlock(idProject: number, idUnitWork: number) {
-    const result = await this.unitWorkRepository
-      .createQueryBuilder('unit_work')
-      .where('unit_work.idUnitWork = :idUnitWork', { idUnitWork })
-      .andWhere('unit_work.unitWork_2 is null')
-      .select(['unit_work.neighborhoodId AS "neighborhoodId"'])
-      .getRawOne();
+    const neighborhoodId = await this.findNeighborhoodId(idUnitWork);
 
-    const mean = await this.treeService.getMeanTreesInBlock(idProject, result.neighborhoodId);
+    const mean = await this.treeService.getMeanTreesInBlock(idProject, neighborhoodId);
     const meanOfTreesInBlocks = mean ? Number(mean).toFixed(2) : '0.00';
 
     return meanOfTreesInBlocks;
@@ -633,7 +577,7 @@ export class UnitWorkService {
     const trees = await this.unitWorkRepository
       .createQueryBuilder('unit_work')
       .innerJoinAndSelect('unit_work.project', 'project')
-      .innerJoinAndSelect('project.tree', 'tree')
+      .innerJoinAndSelect('project.trees', 'tree')
       .innerJoinAndSelect('tree.neighborhood', 'neighborhood')
       .where('unit_work.idUnitWork = :idUnitWork', { idUnitWork })
       .andWhere('project.idProject = :idProject', { idProject })
@@ -644,7 +588,7 @@ export class UnitWorkService {
         'tree.address AS "address"',
         'tree.datetime AS "datetime"',
         'tree.treeValue AS "treeValue"',
-        'tree.treeName AS "treeName"',
+        'tree.treeTypeName AS "treeTypeName"',
         'tree.risk AS "risk"',
       ])
       .getRawMany();
@@ -652,7 +596,8 @@ export class UnitWorkService {
     return trees;
   }
 
-  async getCoordinatesOfNeighborhood(idNeighborhood: number) {
+  async getCoordinatesOfNeighborhood(idUnitWork: number) {
+    const idNeighborhood = await this.findNeighborhoodId(idUnitWork);
     const result = await this.unitWorkRepository.query(
       `SELECT ST_AsGeoJSON(boundary) AS "boundaryGeoJson" FROM neighborhoods WHERE id_neighborhood = $1`,
       [idNeighborhood],
@@ -721,17 +666,19 @@ export class UnitWorkService {
     }
 
     for (const [idNeighborhood, entry] of neighborhoodMap) {
-      const speciesForNeighborhood = speciesCounts.filter((s) => s.neighborhoodId == idNeighborhood);
+      const countsForNeighborhood = speciesCounts.filter((s) => s.neighborhoodId == idNeighborhood);
+      const speciesForNeighborhood = countsForNeighborhood.filter((s) => s.species !== null);
       const riskForNeighborhood = riskCounts.filter((r) => r.neighborhoodId == idNeighborhood);
 
-      const totalTreesCount = speciesForNeighborhood.reduce((sum, s) => sum + s.count, 0);
+      const totalTreesCount = countsForNeighborhood.reduce((sum, s) => sum + s.count, 0);
+      const treesWithSpecies = speciesForNeighborhood.reduce((sum, s) => sum + s.count, 0);
       const predominantSpecies = speciesForNeighborhood.length > 0 ? speciesForNeighborhood[0].species : null;
       const predominantRisk = riskForNeighborhood.length > 0 ? riskForNeighborhood[0].risk : null;
 
       let simpsonIndex = 0;
-      if (totalTreesCount > 1) {
+      if (treesWithSpecies > 1) {
         const sumNiNi1 = speciesForNeighborhood.reduce((sum, s) => sum + s.count * (s.count - 1), 0);
-        simpsonIndex = parseFloat((1 - sumNiNi1 / (totalTreesCount * (totalTreesCount - 1))).toFixed(4));
+        simpsonIndex = parseFloat((1 - sumNiNi1 / (treesWithSpecies * (treesWithSpecies - 1))).toFixed(4));
       }
 
       entry.additionalInfo = { totalTreesCount, predominantSpecies, predominantRisk, simpsonIndex };
